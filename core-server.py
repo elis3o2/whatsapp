@@ -1,246 +1,102 @@
+import asyncio
 import json
-from typing import Optional, Dict, Any
 
-from fastapi import FastAPI, Request, Body, Query, HTTPException
-from fastapi.responses import JSONResponse
-
-from config import SESSIONS, SESSIONS_PORT
-from models import (
-    CommonSuccessModel, EnviarMensajeModel, EnviarUbicacionModel,
-    EnviarArchivo, EnviarEsperarModel, StartFlowModel,
-)
-from responses import COMMON_ERROR_EXAMPLES, COMMON_RESPONSES_POST, COMMON_RESPONSES_SESSION, RESPONSES_STATUS
-from utils import (
-    run_single_port_thread_and_get_response,
-    run_forward_thread_and_get_response,
-    _make_request_single_port,
-    build_ports_priority_queue,
-    send_count_lock, session_send_count,   
-)
+from fastapi import FastAPI, Request, HTTPException, Query
+from config import SESSIONS, SESSIONS_PORT, MAX_BODY_BYTES
+from models import CommonSuccessModel, EnviarMensajeModel, EnviarUbicacionModel, Numero
+from utils import forward_request, request_session, send_count_lock, session_send_count, session_inflight
 
 app = FastAPI(
-    title="Load Balancer Proxy API",
-    description="Proxy / load-balancer que reenvía requests a múltiples backends (round-robin + failover).",
-    version="1.0.0",
+    title='API de mensajería WhatsApp',
+    description='Balanceador de múltiples instancias Baileys para envío y consulta de mensajes y estados.',
+    version='2.0.0',
 )
 
 
-# ──────────────────────────────────────────────
-# Helpers
-# ──────────────────────────────────────────────
-
-def _get_port_from_session_param(qs: Dict[str, Any]) -> int:
-    """Valida el query param 'session' y devuelve el puerto asociado."""
-    session = qs.get('session')
-    if not session:
-        raise HTTPException(status_code=400, detail=COMMON_ERROR_EXAMPLES['faltan_datos']['value'])
-    if session not in SESSIONS:
-        raise HTTPException(status_code=400, detail=COMMON_ERROR_EXAMPLES['sesion_invalida']['value'])
-    return SESSIONS_PORT[session]
+def validate_session(session):
+    if session not in SESSIONS_PORT:
+        raise HTTPException(400, detail={'code': -6, 'error': 'Sesión desconocida'})
+    return session
 
 
-async def _read_request(request: Request) -> tuple[bytes, dict, dict]:
-    """Extrae body, headers y query params de una Request de FastAPI."""
-    body = await request.body()
-    headers = dict(request.headers)
-    params = dict(request.query_params)
-    return body, headers, params
+async def forward_send(request, preferred=None):
+    preferred = preferred or request.query_params.get('session')
+    if preferred is not None:
+        validate_session(preferred)
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_BODY_BYTES:
+            raise HTTPException(413, detail='El cuerpo de la solicitud supera el límite de 21 MiB')
+        chunks.append(chunk)
+    return await forward_request(
+        'POST', request.url.path, dict(request.headers), dict(request.query_params),
+        b''.join(chunks), preferred,
+    )
 
 
-# ──────────────────────────────────────────────
-# Mensajería
-# ──────────────────────────────────────────────
-
-@app.post(
-    "/enviar-mensaje",
-    response_model=CommonSuccessModel,
-    response_description="Resultado del envío del mensaje",
-    tags=["mensajeria"],
-    responses=COMMON_RESPONSES_POST,
-)
-async def enviar_mensaje(payload: EnviarMensajeModel = Body(...), request: Request = None):
-    body, headers, params = await _read_request(request)
-    preferred_session = payload.session or params.get("session")
-    start_ports = build_ports_priority_queue(preferred_session)
-    return run_forward_thread_and_get_response("POST", request.url.path, headers, params, body, None, start_ports)
+@app.post('/enviar-mensaje', response_model=CommonSuccessModel, tags=['mensajería'])
+async def enviar_mensaje(payload: EnviarMensajeModel, request: Request):
+    return await forward_send(request, payload.session)
 
 
-@app.post("/enviar-archivo", tags=["mensajeria"])
+@app.post('/enviar-archivo', tags=['mensajería'])
 async def enviar_archivo(request: Request):
-    body, headers, params = await _read_request(request)
-    # /enviar-archivo recibe multipart; la sesión sólo viene por query param
-    preferred_session = params.get("session")
-    start_ports = build_ports_priority_queue(preferred_session)
-    return run_forward_thread_and_get_response("POST", request.url.path, headers, params, body, None, start_ports)
+    # Multipart con archivo, numero y texto opcional. session se recibe por query.
+    return await forward_send(request)
 
 
-@app.post(
-    "/enviar-ubicacion",
-    response_model=CommonSuccessModel,
-    tags=["mensajeria"],
-    responses=COMMON_RESPONSES_POST,
-)
-async def enviar_ubicacion(payload: EnviarUbicacionModel = Body(...), request: Request = None):
-    body, headers, params = await _read_request(request)
-    preferred_session = getattr(payload, "session", None) or params.get("session")
-    start_ports = build_ports_priority_queue(preferred_session)
-    return run_forward_thread_and_get_response("POST", request.url.path, headers, params, body, None, start_ports)
+@app.post('/enviar-ubicacion', response_model=CommonSuccessModel, tags=['mensajería'])
+async def enviar_ubicacion(payload: EnviarUbicacionModel, request: Request):
+    return await forward_send(request, payload.session)
 
 
-@app.post(
-    "/esperar",
-    response_model=CommonSuccessModel,
-    tags=["mensajeria"],
-    responses=COMMON_RESPONSES_POST,
-)
-async def esperar(payload: EnviarEsperarModel = Body(...), request: Request = None):
-    body, headers, params = await _read_request(request)
-    # FIX: era `session` (NameError) — debe ser `payload.session`
-    preferred_session = payload.session or params.get("session")
-    start_ports = build_ports_priority_queue(preferred_session)
-    return run_forward_thread_and_get_response("POST", request.url.path, headers, params, body, None, start_ports)
+@app.get('/estado/{session}/{id}/{numero}', response_model=CommonSuccessModel, tags=['consultas'])
+async def estado(session: str, id: str, numero: Numero, request: Request):
+    validate_session(session)
+    return await request_session('GET', '/estado', dict(request.headers), {'id': id, 'numero': numero}, session)
 
 
-# ──────────────────────────────────────────────
-# Flows
-# ──────────────────────────────────────────────
-
-@app.post(
-    "/start_flow",
-    response_model=CommonSuccessModel,
-    tags=["flows"],
-    responses=COMMON_RESPONSES_POST,
-)
-async def start_flow(payload: StartFlowModel = Body(...), request: Request = None):
-    body, headers, params = await _read_request(request)
-    preferred_session = getattr(payload, "session", None) or params.get("session")
-    start_ports = build_ports_priority_queue(preferred_session)
-    return run_forward_thread_and_get_response("POST", request.url.path, headers, params, body, None, start_ports)
+@app.get('/get_mensajes', response_model=list[CommonSuccessModel], tags=['consultas'])
+async def get_mensajes(request: Request, numero: Numero, session: str = Query(...)):
+    validate_session(session)
+    return await request_session('GET', '/get_mensajes', dict(request.headers), {'numero': numero}, session)
 
 
-# ──────────────────────────────────────────────
-# Consultas (single-port, sin failover)
-# ──────────────────────────────────────────────
-
-@app.get("/respuesta", tags=["consultas"])
-async def respuesta(
-    session: str = Query(..., description="Session id"),
-    numero: Optional[str] = Query(None),
-    texto: Optional[str] = Query(None),
-    request: Request = None,
-):
-    try:
-        port = _get_port_from_session_param(dict(request.query_params))
-    except HTTPException as e:
-        return JSONResponse({"error": e.detail}, status_code=e.status_code)
-
-    _, headers, params = await _read_request(request)
-    return run_single_port_thread_and_get_response("GET", request.url.path, headers, params, None, None, port)
+@app.get('/qr/{session}', tags=['consultas'])
+async def get_qr(session: str, request: Request):
+    validate_session(session)
+    return await request_session('GET', '/qr', dict(request.headers), None, session)
 
 
-@app.get(
-    "/estado/{session}/{id}/{numero}",
-    tags=["consultas"],
-    response_model=CommonSuccessModel,
-    responses=COMMON_RESPONSES_SESSION,
-)
-async def estado(session: str, id: str, numero: str, request: Request = None):
-    try:
-        port = _get_port_from_session_param({"session": session})
-    except HTTPException as e:
-        return JSONResponse(e.detail, status_code=e.status_code)
-
-    headers = dict(request.headers)
-    return run_single_port_thread_and_get_response("GET", f"/estado/{id}/{numero}", headers, None, None, None, port)
+@app.get('/status/{session}', tags=['consultas'])
+async def get_status(session: str, request: Request):
+    validate_session(session)
+    return await request_session('GET', '/status', dict(request.headers), None, session)
 
 
-@app.get("/get_mensajes", tags=["consultas"])
-async def get_mensajes(
-    numero: str = Query(...),
-    session: str = Query(...),
-    request: Request = None,
-):
-    try:
-        port = _get_port_from_session_param(dict(request.query_params))
-    except HTTPException as e:
-        return JSONResponse({"error": e.detail}, status_code=e.status_code)
-
-    _, headers, params = await _read_request(request)
-    return run_single_port_thread_and_get_response("GET", request.url.path, headers, params, None, None, port)
-
-
-@app.get("/qr/{session}", tags=["consultas"])
-async def get_qr(session: str, request: Request = None):
-    try:
-        port = _get_port_from_session_param({"session": session})
-    except HTTPException as e:
-        return JSONResponse(e.detail, status_code=e.status_code)
-
-    headers = dict(request.headers)
-    return run_single_port_thread_and_get_response("GET", "/qr", headers, None, None, None, port)
-
-
-@app.get("/status/{session}", tags=["consultas"])
-async def get_status(session: str, request: Request = None):
-    try:
-        port = _get_port_from_session_param({"session": session})
-    except HTTPException as e:
-        return JSONResponse(e.detail, status_code=e.status_code)
-
-    headers = dict(request.headers)
-    return run_single_port_thread_and_get_response("GET", "/status", headers, None, None, None, port)
-
-
-# ──────────────────────────────────────────────
-# Admin
-# ──────────────────────────────────────────────
-
-@app.get("/status-all", tags=["admin"], responses=RESPONSES_STATUS)
+@app.get('/status-all', tags=['administración'])
 async def status_all():
-    results = []
-    for session in SESSIONS:
-        port = SESSIONS_PORT[session]
-        result = {}
-
-        _make_request_single_port(
-            method="GET",
-            path="/status",
-            headers={},
-            params={"session": session},
-            data_bytes=None,
-            files_for_requests=None,
-            port=port,
-            result=result,
-        )
-
-        if "error" in result:
-            results.append({"session": session, "state": "error", "port": port})
-            continue
-
-        try:
-            data = json.loads(result.get("content", b"").decode("utf-8"))
-            state = data.get("state", "unknown")
-        except Exception:
-            state = "unknown"
-
-        results.append({"session": session, "state": state, "port": port})
-
-    return results
+    async def status(session):
+        response = await request_session('GET', '/status', {}, None, session)
+        state = 'error'
+        if response.status_code == 200:
+            try:
+                state = json.loads(response.body).get('state', 'unknown')
+            except (ValueError, AttributeError):
+                state = 'unknown'
+        return {'session': session, 'state': state, 'port': SESSIONS_PORT[session]}
+    return await asyncio.gather(*(status(session) for session in SESSIONS))
 
 
-# ──────────────────────────────────────────────
-# Debug / Health
-# ──────────────────────────────────────────────
-@app.get("/debug", tags=["debug"])
-async def debug_rr():
+@app.get('/debug', tags=['administración'])
+async def debug():
     with send_count_lock:
-        counts = dict(session_send_count)
-    return {
-        "session_send_counts": counts,
-        "sessions": SESSIONS,
-        "session_to_port": SESSIONS_PORT,
-    }
-    
-@app.get("/", tags=["health"])
+        counts, inflight = dict(session_send_count), dict(session_inflight)
+    return {'session_send_counts': counts, 'session_inflight': inflight,
+            'sessions': SESSIONS, 'session_to_port': SESSIONS_PORT}
+
+
+@app.get('/', tags=['salud'])
 async def root():
-    return {"ok": True}
+    return {'ok': True}

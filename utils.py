@@ -1,208 +1,100 @@
 import threading
-import requests
-from io import BytesIO
-from typing import Optional
+
+import httpx
 from fastapi.responses import Response, JSONResponse
-from responses import COMMON_ERROR_EXAMPLES
-from config import SESSIONS, SESSIONS_PORT, HOST, FORWARD_TIMEOUT, HOP_BY_HOP_HEADERS
+from config import SESSIONS, SESSIONS_PORT, HOST, FORWARD_TIMEOUT, CONNECT_TIMEOUT, HOP_BY_HOP_HEADERS
 
-
-# ── Least-sends state ──────────────────────────────────────────────────────────
 send_count_lock = threading.Lock()
-session_send_count: dict[str, int] = {s: 0 for s in SESSIONS}
-PORT_TO_SESSION: dict[int, str] = {v: k for k, v in SESSIONS_PORT.items()}
+session_send_count = {session: 0 for session in SESSIONS}
+session_inflight = {session: 0 for session in SESSIONS}
 
 
-def _increment_send_count(port: int, method: str) -> None:
-    if method.upper() == "GET":
-        return
-    session = PORT_TO_SESSION.get(port)
-    if session:
-        with send_count_lock:
-            session_send_count[session] += 1
+def filter_headers(headers, response=False):
+    connection_tokens = {
+        value.strip().lower() for value in headers.get('connection', '').split(',')
+    }
+    excluded = HOP_BY_HOP_HEADERS | connection_tokens | {'host', 'content-length'}
+    if response:
+        # httpx entrega el contenido descomprimido; Starlette recalcula su longitud.
+        excluded |= {'content-encoding'}
+    return {key: value for key, value in headers.items() if key.lower() not in excluded}
 
 
-def build_ports_priority_queue(preferred_session: Optional[str]) -> list[int]:
-    """
-    Devuelve la lista de puertos ordenada por menor cantidad de envíos (least-sends).
-    Si se especifica una sesión válida, la mueve al frente sin alterar el resto.
-    """
+def _client():
+    return httpx.AsyncClient(
+        trust_env=False,
+        timeout=httpx.Timeout(FORWARD_TIMEOUT, connect=CONNECT_TIMEOUT),
+    )
+
+
+def _reserve_session(preferred, attempted):
     with send_count_lock:
-        ordered = sorted(SESSIONS, key=lambda s: session_send_count[s])
-
-    if preferred_session and preferred_session in SESSIONS:
-        ordered.remove(preferred_session)
-        ordered.insert(0, preferred_session)
-
-    return [SESSIONS_PORT[s] for s in ordered]
-
-
-# ── Helpers ────────────────────────────────────────────────────────────────────
-
-def filter_response_headers(headers: dict) -> dict:
-    return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
+        available = [session for session in SESSIONS if session not in attempted]
+        if not available:
+            return None
+        selected = preferred if preferred in available else min(
+            available, key=lambda session: session_send_count[session] + session_inflight[session]
+        )
+        session_inflight[selected] += 1
+        return selected
 
 
-def _build_request_payload(
-    data_bytes: Optional[bytes],
-    files_for_requests: Optional[dict],
-) -> tuple[Optional[dict], Optional[bytes | dict]]:
-    if not files_for_requests:
-        return None, data_bytes
-
-    ff = files_for_requests.get('__form_fields__')
-    form_fields = ff.get('form_fields') if ff else None
-
-    files_payload = None
-    if any(k != '__form_fields__' for k in files_for_requests):
-        files_payload = {
-            fieldname: (
-                info.get('filename') or fieldname,
-                BytesIO(info.get('content', b'')),
-                info.get('content_type'),
-            )
-            for fieldname, info in files_for_requests.items()
-            if fieldname != '__form_fields__'
-        }
-
-    return files_payload, form_fields or None
+def _response(response):
+    return Response(
+        content=response.content,
+        status_code=response.status_code,
+        headers=filter_headers(response.headers, response=True),
+    )
 
 
-# ── Forwarding ─────────────────────────────────────────────────────────────────
-
-def _make_requests_loop_and_forward(
-    method: str,
-    path: str,
-    headers: dict,
-    params: dict,
-    data_bytes: Optional[bytes],
-    files_for_requests: Optional[dict],
-    start_ports: list[int],
-    result: dict,
-) -> None:
-    fwd_headers = {k: v for k, v in (headers or {}).items() if k.lower() != 'host'}
-    files_payload, data_param = _build_request_payload(data_bytes, files_for_requests)
-    last_error = None
-
-    for port in start_ports:
-        try:
-            resp = requests.request(
-                method=method,
-                url=f"http://{HOST}:{port}{path}",
-                headers=fwd_headers,
-                params=params,
-                data=data_param,
-                files=files_payload,
-                timeout=FORWARD_TIMEOUT,
-                proxies={"http": None, "https": None},
-            )
-
-            if resp.status_code >= 500:
-                last_error = f"HTTP {resp.status_code} from port {port}"
+async def forward_request(method, path, headers, params, body, preferred=None):
+    attempted = set()
+    async with _client() as client:
+        while (session := _reserve_session(preferred, attempted)) is not None:
+            attempted.add(session)
+            try:
+                response = await client.request(
+                    method, f'http://{HOST}:{SESSIONS_PORT[session]}{path}',
+                    headers=filter_headers(headers), params=params, content=body,
+                )
+                # Sólo este error garantiza que Baileys no inició el envío.
+                if response.status_code == 503:
+                    try:
+                        if response.json().get('code') == -4:
+                            continue
+                    except (ValueError, AttributeError):
+                        pass
+                if 200 <= response.status_code < 300:
+                    with send_count_lock:
+                        session_send_count[session] += 1
+                return _response(response)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # No se estableció conexión: se puede intentar otra instancia.
                 continue
-
-            _increment_send_count(port, method)  
-            result['status_code'] = resp.status_code
-            result['headers'] = dict(resp.headers)
-            result['content'] = resp.content
-            return
-
-        except Exception as e:
-            last_error = str(e)
-
-    result['error'] = last_error or "No response from any backend"
-
-
-def _make_request_single_port(
-    method: str,
-    path: str,
-    headers: dict,
-    params: Optional[dict],
-    data_bytes: Optional[bytes],
-    files_for_requests: Optional[dict],
-    port: int,
-    result: dict,
-) -> None:
-    fwd_headers = {k: v for k, v in (headers or {}).items() if k.lower() != 'host'}
-    files_payload, data_param = _build_request_payload(data_bytes, files_for_requests)
-
-    try:
-        resp = requests.request(
-            method=method,
-            url=f"http://{HOST}:{port}{path}",
-            headers=fwd_headers,
-            params=params,
-            data=data_param,
-            files=files_payload,
-            timeout=FORWARD_TIMEOUT,
-            proxies={"http": None, "https": None},
-        )
-        _increment_send_count(port, method)          # ← solo si no hubo excepción
-        result['status_code'] = resp.status_code
-        result['headers'] = dict(resp.headers)
-        result['content'] = resp.content
-
-    except Exception as e:
-        result['error'] = str(e)
+            except httpx.RequestError:
+                # Podría haberse enviado. No repetir automáticamente en otra sesión.
+                return JSONResponse({
+                    'code': -9,
+                    'error': 'No se pudo confirmar el resultado del envío',
+                    'session': session,
+                    'resultado': 'desconocido',
+                    'reenviar': False,
+                }, status_code=504)
+            finally:
+                with send_count_lock:
+                    session_inflight[session] -= 1
+    return JSONResponse({'code': -8, 'error': 'No hay sesiones disponibles'}, status_code=502)
 
 
-# ── Thread runners ─────────────────────────────────────────────────────────────
-
-def run_forward_thread_and_get_response(
-    method: str,
-    path: str,
-    headers: dict,
-    params: dict,
-    data_bytes: Optional[bytes],
-    files_for_requests: Optional[dict],
-    start_ports: list[int],
-) -> Response | JSONResponse:
-    result = {}
-    th = threading.Thread(
-        target=_make_requests_loop_and_forward,
-        args=(method, path, headers, params, data_bytes, files_for_requests, start_ports, result),
-        daemon=True,
-    )
-    th.start()
-    th.join()
-
-    if 'error' in result:
-        return JSONResponse(
-            {"error": "No backend available or all backends failed", "detail": result['error']},
-            status_code=502,
-        )
-
-    return Response(
-        content=result.get('content', b''),
-        status_code=result.get('status_code'),
-        headers=filter_response_headers(result.get('headers', {})),
-    )
-
-
-def run_single_port_thread_and_get_response(
-    method: str,
-    path: str,
-    headers: dict,
-    params: Optional[dict],
-    data_bytes: Optional[bytes],
-    files_for_requests: Optional[dict],
-    port: int,
-) -> Response | JSONResponse:
-    result = {}
-    th = threading.Thread(
-        target=_make_request_single_port,
-        args=(method, path, headers, params, data_bytes, files_for_requests, port, result),
-        daemon=True,
-    )
-    th.start()
-    th.join()
-
-    if 'error' in result:
-        print("ERROR EN REQUEST:", result)
-        return JSONResponse(COMMON_ERROR_EXAMPLES["sesion_invalida"]['value'], status_code=502)
-
-    return Response(
-        content=result.get('content', b''),
-        status_code=result.get('status_code'),
-        headers=filter_response_headers(result.get('headers', {})),
-    )
+async def request_session(method, path, headers, params, session):
+    async with _client() as client:
+        try:
+            response = await client.request(
+                method, f'http://{HOST}:{SESSIONS_PORT[session]}{path}',
+                headers=filter_headers(headers), params=params,
+            )
+            return _response(response)
+        except httpx.RequestError:
+            return JSONResponse({
+                'code': -7, 'error': 'Instancia no disponible', 'session': session,
+            }, status_code=502)

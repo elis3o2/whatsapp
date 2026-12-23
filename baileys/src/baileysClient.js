@@ -1,215 +1,128 @@
-// baileysClient.js — Inicialización del socket Baileys, reconexión y listeners de eventos.
-
-const {
-  default: makeWASocket,
-  useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-} = require('@whiskeysockets/baileys')
-
-const fs     = require('fs')
-const path   = require('path')
-const crypto = require('crypto')
+const fs = require('fs')
+const path = require('path')
 const QRCode = require('qrcode')
-const qrcodeTerminal = require('qrcode-terminal')
-const { HttpsProxyAgent } = require('https-proxy-agent')
+const pino = require('pino')
+const { state, SESSION_ID } = require('./state')
+const { storeMessage, updateAck } = require('./messageStore')
 
-const { state } = require('./state')
-const { storeMessage, updateAck, getStoredMessage } = require('./messageStore')
-const { normalizeBaileysMessage } = require('./messageUtils')
-const { loadFlowByName, processFlowForChat, resolveIncomingForWait } = require('./flowEngine')
+let reconnectTimer = null
+let connecting = null
 
-const agent = new HttpsProxyAgent(process.env.HTTPS_PROXY)
-
-function restartProcess(reason) {
-  if (state.restarting) return
-  state.restarting = true
-  console.error('♻ Reiniciando proceso:', reason)
-  setTimeout(() => process.exit(1), 1000)
+function attemptReconnect() {
+  if (state.stopping || reconnectTimer) return
+  const delay = Math.min(30000, 2000 * ++state.reconnectAttempts)
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    initBaileys().catch(error => {
+      console.error('No se pudo conectar:', error.message)
+      attemptReconnect()
+    })
+  }, delay)
 }
 
-function attemptReconnect(sessionId) {
-  if (state.reconnecting) return
-  state.reconnecting = true
-  state.reconnectAttempts = 0
-
-  const tryOnce = async () => {
-    state.reconnectAttempts++
-    const waitMs = Math.min(30000, 2000 * state.reconnectAttempts)
-    console.log(`🔁 Intento de reconexión #${state.reconnectAttempts} en ${waitMs}ms`)
-
-    setTimeout(async () => {
-      try {
-        state.clientReady = false
-        if (state.sock) {
-          try { state.sock.end(undefined) } catch (e) { console.warn('sock.end error:', e.message) }
-          state.sock = null
-        }
-        await initBaileys(sessionId)
-        state.reconnecting = false
-        state.reconnectAttempts = 0
-      } catch (err) {
-        console.error('Error durante reconexión:', err)
-        if (state.reconnectAttempts < 10) tryOnce()
-        else { console.error('🔻 Superados intentos de reconexión'); state.reconnecting = false }
-      }
-    }, waitMs)
+// Se exporta por separado para probar eventos sin conectar a WhatsApp.
+function registerMessageHandlers(sock) {
+  const safely = handler => data => {
+    if (state.sock !== sock || state.stopping) return
+    try { handler(data) } catch (error) { console.error('Error guardando mensaje/estado:', error.message) }
   }
-
-  tryOnce()
+  sock.ev.on('messages.upsert', safely(({ messages }) => {
+    for (const msg of messages) {
+      const jid = msg.key?.remoteJidAlt || msg.key?.remoteJid
+      if (jid && !jid.endsWith('@g.us') && jid !== 'status@broadcast') storeMessage(jid, msg)
+    }
+  }))
+  sock.ev.on('messages.update', safely(updates => {
+    for (const { key, update } of updates) {
+      if (key.fromMe !== false && update.status !== undefined) updateAck(key.id, update.status)
+    }
+  }))
+  sock.ev.on('message-receipt.update', safely(updates => {
+    for (const { key, receipt } of updates) {
+      if (key.fromMe === false) continue
+      const ack = receipt.playedTimestamp ? 5 : receipt.readTimestamp ? 4 : receipt.receiptTimestamp ? 3 : null
+      if (ack !== null) updateAck(key.id, ack)
+    }
+  }))
 }
 
-async function initBaileys(sessionId) {
-  console.log(`🟡 Iniciando Baileys para sessionId=${sessionId}`)
-
-  const authDir = path.join(__dirname, '..', `.auth_${sessionId}`)
-  if (!fs.existsSync(authDir)) fs.mkdirSync(authDir, { recursive: true })
-
-  const { state: authState, saveCreds } = await useMultiFileAuthState(authDir)
-  const { version } = await fetchLatestBaileysVersion()
-  console.log(`ℹ️  Baileys version WA: ${version.join('.')}`)
-
+async function connect() {
+  const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = await import('@whiskeysockets/baileys')
+  const authDir = path.join(__dirname, '..', `.auth_${SESSION_ID}`)
+  const { state: auth, saveCreds } = await useMultiFileAuthState(authDir)
+  if (state.stopping) return
+  const proxy = process.env.HTTPS_PROXY || process.env.https_proxy
+  const agent = proxy ? new (await import('https-proxy-agent')).HttpsProxyAgent(proxy) : undefined
+  state.clientReady = false
+  state.qr = null
+  const previous = state.sock
+  state.sock = null
+  previous?.end(undefined)
   const sock = makeWASocket({
-    version,
-    auth: authState,
+    auth,
     agent,
-    printQRInTerminal: false,
-    logger: { level: 'silent', trace(){}, debug(){}, info(){}, warn: console.warn.bind(console), error: console.error.bind(console), child(){ return this } },
-    browser: ['Chrome (Linux)', 'Chrome', '120.0.0'],
+    fetchAgent: agent,
+    logger: pino({ level: process.env.LOG_LEVEL || 'warn' }),
     syncFullHistory: false,
     markOnlineOnConnect: false,
   })
-
   state.sock = sock
-
-  sock.ev.on('creds.update', saveCreds)
-
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update
-
-    if (qr) {
-      console.log(`📷 [${sessionId}] QR recibido`)
-      try {
-        qrcodeTerminal.generate(qr, { small: true })
-        const qrDir = path.join(__dirname, '..', 'qr')
-        if (!fs.existsSync(qrDir)) fs.mkdirSync(qrDir, { recursive: true })
-        const pngPath = path.join(qrDir, `${sessionId}.png`)
-        await QRCode.toFile(pngPath, qr)
-        const dataUrl = await QRCode.toDataURL(qr)
-        state.qrStore.set(sessionId, dataUrl)
-        console.log(`✅ QR guardado en ${pngPath}`)
-      } catch (err) {
-        console.error('❌ Error generando QR:', err)
-      }
-    }
-
-    if (connection === 'open') {
-      console.log(`✅ Cliente ${sessionId} conectado (open)`)
-      state.clientReady = true
-      state.reconnecting = false
-      state.reconnectAttempts = 0
-    }
-
-    if (connection === 'close') {
-      state.clientReady = false
-      const code   = lastDisconnect?.error?.output?.statusCode
-      console.dir(lastDisconnect, { depth: null })
-      const reason = DisconnectReason[code] || code
-      console.warn(`⚠️ Conexión cerrada: ${reason} (${code})`)
-      if (code === DisconnectReason.loggedOut) {
-        console.error('❌ Sesión cerrada (loggedOut). Escaneá el QR nuevamente.')
-        try { fs.rmSync(authDir, { recursive: true, force: true }) } catch (e) {}
-      }
-      attemptReconnect(sessionId)
-    }
+  registerMessageHandlers(sock)
+  sock.ev.on('creds.update', () => {
+    if (state.sock === sock && !state.stopping) saveCreds().catch(error => console.error('Error guardando sesión:', error.message))
   })
-
-  // ── Mensajes entrantes + persistencia ─────────────────────────────────────
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-
-    for (const msg of messages) {
-      const jid = msg.key?.remoteJid
-      if (jid) storeMessage(jid, msg)
-    }
-
-    if (type !== 'notify') return
-
-    for (const msg of messages) {
-
-      if (msg.key.fromMe) continue
-
-      const norm = normalizeBaileysMessage(msg)
-      const chatId = msg.key.remoteJidAlt || ''
-      const numero = chatId.split('@')[0]
-      const texto = (norm.body || '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .toLowerCase()
-
-      
-    }
-  })
-
-  // ── ACK / recibo de entrega y lectura ──────────────────────────────────────
-  // message-receipt.update llega cuando el destinatario recibe o lee el mensaje
-  sock.ev.on('message-receipt.update', (updates) => {
-    for (const { key, receipt } of updates) {
-      const jid = key.remoteJid
-      if (!jid || !key.id) continue
-      // receipt.receiptTimestamp → leído; receipt.readTimestamp → idem en algunos clientes
-      const ack = receipt.readTimestamp ? 3
-        : receipt.receiptTimestamp ? 2
-        : 1
-      updateAck(key.id, jid, ack)
-    }
-  })
-
-  // messages.update llega cuando WhatsApp actualiza el status de un mensaje propio
-  sock.ev.on('messages.update', (updates) => {
-    for (const { key, update } of updates) {
-      const jid = key.remoteJid
-      if (!jid || !key.id) continue
-      if (update.status !== undefined) {
-        updateAck(key.id, jid, update.status)
-        // Actualizar también el raw almacenado
-        const existing = getStoredMessage(jid, key.id)
-        if (existing) {
-          existing.status = update.status
-          storeMessage(jid, existing)
+  sock.ev.on('connection.update', update => {
+    void (async () => {
+      if (state.sock !== sock || state.stopping) return
+      const { connection, lastDisconnect, qr } = update
+      if (qr) {
+        const png = await QRCode.toBuffer(qr)
+        if (state.sock === sock && !state.clientReady && !state.stopping) {
+          state.qr = png
+          console.log(`Sesión ${SESSION_ID}: QR disponible en /qr`)
         }
       }
-    }
+      if (connection === 'open') {
+        state.clientReady = true
+        state.qr = null
+        state.reconnectAttempts = 0
+        if (reconnectTimer) clearTimeout(reconnectTimer)
+        reconnectTimer = null
+        console.log(`Sesión ${SESSION_ID} conectada`)
+      }
+      if (connection === 'close') {
+        state.clientReady = false
+        state.qr = null
+        state.sock = null
+        const code = lastDisconnect?.error?.output?.statusCode
+        if (code === DisconnectReason.loggedOut) {
+          // La sesión ya fue invalidada por WhatsApp. La siguiente conexión solicita un QR.
+          await fs.promises.rm(authDir, { recursive: true, force: true })
+        }
+        attemptReconnect()
+      }
+    })().catch(error => {
+      console.error('Error de conexión:', error.message)
+      attemptReconnect()
+    })
   })
 }
 
-// ─── Chequeo periódico ────────────────────────────────────────────────────────
-function startHealthCheck(sessionId) {
-  setInterval(async () => {
-    console.log('🕐 Chequeando estado de WhatsApp...')
-    try {
-      if (!state.sock || !state.clientReady) {
-        console.warn('❌ Cliente NO ready')
-        restartProcess('clientReady=false')
-        return
-      }
-      // En Baileys no hay getState(), verificamos con readyState del WS
-      const wsState = state.sock.ws?.readyState   // 1 = OPEN
-      if (wsState !== 1) {
-        console.warn('❌ WebSocket no está OPEN:', wsState)
-        restartProcess(`wsState=${wsState}`)
-        return
-      }
-      console.log('✅ WhatsApp OK')
-    } catch (err) {
-      console.error('❌ Error chequeando estado:', err.message)
-      restartProcess(err.message)
-    }
-  }, 60 * 60 * 1000)
+function initBaileys() {
+  if (state.stopping) return Promise.resolve()
+  if (!connecting) connecting = connect().finally(() => { connecting = null })
+  return connecting
 }
 
-module.exports = {
-  initBaileys,
-  attemptReconnect,
-  restartProcess,
-  startHealthCheck,
+function stopBaileys() {
+  state.stopping = true
+  state.clientReady = false
+  state.qr = null
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  reconnectTimer = null
+  const sock = state.sock
+  state.sock = null
+  sock?.end(undefined)
 }
+
+module.exports = { initBaileys, attemptReconnect, stopBaileys, registerMessageHandlers }

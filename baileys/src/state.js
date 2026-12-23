@@ -1,21 +1,14 @@
-// state.js — Estado global compartido entre módulos.
-// Se expone como objeto mutable para que todos los módulos vean los mismos valores
-// incluso cuando `sock` se reemplaza en cada reconexión.
-
 const SESSION_ID = process.env.SESSION_ID || 'default'
-const PORT       = process.env.PORT ? parseInt(process.env.PORT, 10) : 3005
+const PORT = Number(process.env.PORT || 3005)
+if (!/^[a-zA-Z0-9_-]+$/.test(SESSION_ID)) throw new Error('SESSION_ID inválido')
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error('PORT inválido')
 
 const state = {
-  sock:         null,   // socket Baileys activo
-  clientReady:  false,
-  restarting:   false,
-  reconnecting: false,
+  sock: null,
+  clientReady: false,
+  qr: null,
   reconnectAttempts: 0,
-  qrStore:      new Map(),
+  stopping: false,
 }
 
-module.exports = {
-  state,
-  SESSION_ID,
-  PORT,
-}
+module.exports = { state, SESSION_ID, PORT }

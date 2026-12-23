@@ -1,73 +1,82 @@
-// messageStore.js — Persistencia de mensajes (SQLite) y manejo de ACKs.
-const {
-  db,
-  insertMensaje,
-  getMensajeById,
-  getMensajesByNumero,
-  updateMensaje,
-} = require('./db')
+const { db, insertMensaje, getMensajeById, getMensajesByNumero, updateMensaje } = require('./db')
 const { normalizeJid } = require('./jidUtils')
+const { state } = require('./state')
+const { createStatusWebhook } = require('./statusWebhook')
+
+const statusWebhook = createStatusWebhook({
+  db,
+  url: process.env.STATUS_WEBHOOK_URL?.trim(),
+  token: process.env.STATUS_WEBHOOK_TOKEN || '',
+  timeoutMs: Number(process.env.STATUS_WEBHOOK_TIMEOUT_MS || 10000),
+})
+
+// Un recibo puede llegar antes de que sendMessage termine de devolver el mensaje.
+const pendingAcks = new Map()
+function mergeAck(current, next) {
+  return next === 0 && current <= 1 ? 0 : Math.max(current, next)
+}
+
+const saveMessage = db.transaction((values, initialAck, hadPendingAck) => {
+  const previous = getStoredMessage(values.id)
+  insertMensaje.run(values)
+  const current = getStoredMessage(values.id)
+  const changed = previous ? previous.ack !== current.ack : hadPendingAck && initialAck !== current.ack
+  if (changed) statusWebhook.enqueue(current)
+  return current
+})
+
+const saveAck = db.transaction((id, ack) => {
+  const previous = getStoredMessage(id)
+  if (!previous) return false
+  updateMensaje.run({ id, ack })
+  const current = getStoredMessage(id)
+  if (previous.ack !== current.ack) statusWebhook.enqueue(current)
+  return true
+})
 
 function storeMessage(jid, msg) {
-  if (!jid || !msg?.key?.id) return
-  try {
-    const body = msg.message?.conversation
-      || msg.message?.extendedTextMessage?.text
-      || msg.message?.imageMessage?.caption
-      || msg.message?.videoMessage?.caption
-      || ''
-
-    insertMensaje.run({
-      id:             msg.key.id,
-      numero:         normalizeJid(jid),
-      from_me:        msg.key.fromMe ? 1 : 0,
-      ack:            msg.status ?? 1,
-      datetime_envio: Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000),
-      timestamp:      Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000),
-      body,
-    })
-  } catch (e) {
-    console.error('[storeMessage] error:', e.message)
-  }
+  if (!jid || !msg?.key?.id) return null
+  const body = msg.message?.conversation
+    || msg.message?.extendedTextMessage?.text
+    || msg.message?.imageMessage?.caption
+    || msg.message?.videoMessage?.caption
+    || msg.message?.documentMessage?.caption
+    || ''
+  const timestamp = Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)
+  const initialAck = msg.status ?? 1
+  let ack = initialAck
+  if (pendingAcks.has(msg.key.id)) ack = mergeAck(ack, pendingAcks.get(msg.key.id))
+  const saved = saveMessage({
+    id: msg.key.id,
+    numero: normalizeJid(jid),
+    from_me: msg.key.fromMe ? 1 : 0,
+    ack,
+    datetime_envio: timestamp,
+    timestamp,
+    body,
+    remitente: normalizeJid(state.sock?.user?.id),
+  }, initialAck, pendingAcks.has(msg.key.id))
+  pendingAcks.delete(msg.key.id)
+  statusWebhook.wake()
+  return saved
 }
 
 function getStoredMessage(id) {
-  try {
-    const row = getMensajeById.get(id)
-    return row || null
-  } catch (e) {
-    console.error('[getStoredMessage] error:', e.message)
-    return null
-  }
+  return getMensajeById.get(id) || null
 }
 
 function getStoredMessagesByJid(jid) {
-  try {
-    return getMensajesByNumero.all(normalizeJid(jid))
-  } catch (e) {
-    console.error('[getStoredMessagesByJid] error:', e.message)
-    return []
-  }
+  return getMensajesByNumero.all(normalizeJid(jid))
 }
 
-// Actualizar ACK — busca solo por id para no depender del JID (@lid vs @s.whatsapp.net)
-function updateAck(id, jid, ack) {
-  try {
-    const changes = updateMensaje.run(ack, id).changes
-    if (changes === 0) {
-      console.warn(`[updateAck] no se encontró mensaje id=${id} (jid=${jid})`)
-    } else {
-      console.log(`[updateAck] id=${id} → ack=${ack}`)
-    }
-  } catch (e) {
-    console.error('[updateAck] error:', e.message)
+function updateAck(id, ack) {
+  if (!id || !Number.isInteger(ack) || ack < 0 || ack > 5) return
+  if (!saveAck(id, ack)) {
+    const previous = pendingAcks.get(id)
+    pendingAcks.set(id, previous === undefined ? ack : mergeAck(previous, ack))
+    if (pendingAcks.size > 1000) pendingAcks.delete(pendingAcks.keys().next().value)
   }
+  statusWebhook.wake()
 }
 
-module.exports = {
-  db,
-  storeMessage,
-  getStoredMessage,
-  getStoredMessagesByJid,
-  updateAck,
-}
+module.exports = { db, storeMessage, getStoredMessage, getStoredMessagesByJid, updateAck, statusWebhook }

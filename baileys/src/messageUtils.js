@@ -1,73 +1,23 @@
-// messageUtils.js — Normalización de mensajes Baileys al formato simplificado usado en toda la app.
+const { SESSION_ID } = require('./state')
 
-const { state } = require('./state')
+// Escala nativa de Baileys. OK indica que la API procesó la operación;
+// estado/ack indican el avance real del mensaje.
+const ACK_NAMES = ['ERROR', 'PENDIENTE', 'ENVIADO', 'ENTREGADO', 'LEIDO', 'REPRODUCIDO']
 
-/**
- * Convierte un mensaje de Baileys al formato simplificado que usan
- * los resolvers / waitResponse (similar al objeto Message de wwjs).
- */
-function normalizeBaileysMessage(msg) {
-  const key   = msg.key || {}
-  const msgId = key.id || ''
-
-  const jid =
-    key.remoteJidAlt ||
-    key.remoteJid ||
-    key.participantAlt ||
-    ''
-
-  const fromMe = key.fromMe || false
-
-  const body =
-    msg.message?.conversation ||
-    msg.message?.extendedTextMessage?.text ||
-    msg.message?.imageMessage?.caption ||
-    msg.message?.videoMessage?.caption ||
-    ''
-
-  const ts = msg.messageTimestamp
-    ? Number(msg.messageTimestamp)
-    : Math.floor(Date.now() / 1000)
-
-  const number = jid.split('@')[0]
-
-  const myId =
-    state.sock?.user?.id?.split(':')[0] || ''
-
+function formatStoredMessage(row) {
   return {
-    id: { id: msgId, fromMe },
-    body,
-    timestamp: ts,
-
-    from: jid,
-
-    to: fromMe
-      ? jid
-      : `${myId}@s.whatsapp.net`,
-
-    _data: {
-      from: {
-        user: fromMe ? myId : number
-      },
-      to: {
-        user: fromMe ? number : myId
-      }
-    },
-
-    ack: msg.status ?? 1,
-    _raw: msg
+    code: 0,
+    id: row.id,
+    status: 'OK',
+    ack: row.ack,
+    estado: ACK_NAMES[row.ack] || 'DESCONOCIDO',
+    from: row.from_me ? row.remitente : row.numero,
+    to: row.from_me ? row.numero : row.remitente,
+    time: new Date(row.datetime_envio * 1000).toISOString(),
+    session: SESSION_ID,
+    body: row.body || '',
+    fromMe: Boolean(row.from_me),
   }
 }
 
-function formatFechaFromMessage(message) {
-  const ts = message.timestamp || Math.floor(Date.now() / 1000)
-  return new Date(ts * 1000).toLocaleString('sv-SE', {
-    timeZone: 'America/Argentina/Buenos_Aires',
-    hour12: false,
-  }).replace(' ', 'T')
-}
-
-module.exports = {
-  normalizeBaileysMessage,
-  formatFechaFromMessage,
-}
+module.exports = { formatStoredMessage }

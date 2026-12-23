@@ -1,28 +1,30 @@
-// main.js — Entrypoint. Arma la app Express, monta las rutas y arranca Baileys.
+const app = require('./app')
+const { PORT, SESSION_ID } = require('./state')
+const { db, statusWebhook } = require('./messageStore')
+const { initBaileys, attemptReconnect, stopBaileys } = require('./baileysClient')
 
-const express = require('express')
-
-const { SESSION_ID, PORT } = require('./state')
-const { initBaileys, startHealthCheck } = require('./baileysClient')
-const routes = require('./routes')
-
-console.log('🟢 Iniciando main.js (Baileys) — pid:', process.pid)
-console.log('🔧 SESSION_ID:', SESSION_ID)
-
-process.on('unhandledRejection', (reason, p) => console.error('Unhandled Rejection:', p, reason))
-process.on('uncaughtException',  (err)       => console.error('Uncaught Exception:', err))
-
-const app = express()
-app.use(express.json())
-app.use(express.urlencoded({ extended: true }))
-app.use(routes)
-
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Servidor escuchando en http://0.0.0.0:${PORT}`)
+// El balanceador es el punto de acceso público; las instancias son locales.
+const host = process.env.BIND_HOST || '127.0.0.1'
+const server = app.listen(PORT, host, () => {
+  console.log(`Baileys ${SESSION_ID}: http://${host}:${PORT}`)
+  statusWebhook.start()
+  initBaileys().catch(error => {
+    console.error('Error iniciando WhatsApp:', error.message)
+    attemptReconnect()
+  })
 })
 
-startHealthCheck(SESSION_ID)
-
-initBaileys(SESSION_ID).catch(err => {
-  console.error('Error en initBaileys inicial:', err)
-})
+let stopping = false
+function shutdown() {
+  if (stopping) return
+  stopping = true
+  stopBaileys()
+  server.close(async () => {
+    await statusWebhook.stop()
+    db.close()
+    process.exit(0)
+  })
+  setTimeout(() => process.exit(1), 10000).unref()
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
