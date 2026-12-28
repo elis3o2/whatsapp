@@ -31,12 +31,14 @@ SESSION_ID=b PORT=3022 npm --prefix baileys start
 En otra terminal, iniciar el balanceador:
 
 ```bash
-WA_SESSIONS='{"a":3021,"b":3022}' env/bin/python -m uvicorn core-server:app --host 0.0.0.0 --port 3000
+env/bin/python -m uvicorn core-server:app --host 0.0.0.0 --port 3000
 ```
 
-Agregar más sesiones al JSON y abrir una instancia por cada puerto. Sin `WA_SESSIONS`, se conservan los valores anteriores: sesiones `a` a `j`, puertos `3021` a `3030`. Por ejemplo, una sesión `bot` en el puerto 3005 se incluye con `"bot":3005`.
+Las sesiones y sus puertos se configuran únicamente en el mapa `SESSIONS_PORT` de `config.py`, con una entrada por sesión. El archivo incluye las sesiones `a` a `j`, con puertos `3021` a `3030`. Para usar solamente las dos instancias del ejemplo, dejar únicamente las entradas `'a': 3021` y `'b': 3022`.
 
-Cada `SESSION_ID` debe ser único. No ejecutar dos procesos sobre la misma sesión/base. Las instancias escuchan en `127.0.0.1`; el punto de entrada para los clientes es el balanceador. `BIND_HOST` permite cambiar la interfaz de una instancia y `WA_BACKEND_HOST` la dirección que usa el balanceador.
+Para agregar una sesión, añadir su entrada (por ejemplo, `'bot': 3005`) y abrir una instancia con el mismo nombre y puerto (`SESSION_ID=bot PORT=3005 npm --prefix baileys start`). Reiniciar el balanceador después de modificar `config.py`.
+
+Cada `SESSION_ID` debe ser único. No ejecutar dos procesos sobre la misma sesión/base. Las instancias escuchan en `127.0.0.1`; el punto de entrada para los clientes es el balanceador. `BIND_HOST` permite cambiar la interfaz de una instancia. La dirección que usa el balanceador se configura únicamente en `HOST` dentro de `config.py`; después de cambiarla, reiniciar el balanceador.
 
 Si WhatsApp requiere un proxy, configurar `HTTPS_PROXY` en el entorno de las instancias. No hay credenciales incorporadas en el código. Las conexiones locales del balanceador ignoran los proxies del entorno.
 
@@ -90,15 +92,19 @@ La lectura depende de los recibos que WhatsApp proporcione. Las consultas funcio
 
 ## Notificaciones de cambios de estado
 
-Configurar `STATUS_WEBHOOK_URL` al iniciar **cada instancia Baileys**:
+Configurar `STATUS_WEBHOOK_URL` únicamente en el archivo `config.py` de la raíz del proyecto:
 
-```bash
-SESSION_ID=a PORT=3021 \
-STATUS_WEBHOOK_URL='https://mi-servidor.example/estados-whatsapp' \
-npm --prefix baileys start
+```python
+STATUS_WEBHOOK_URL = 'https://mi-servidor.example/estados-whatsapp'
 ```
 
-Se puede usar el mismo endpoint en todas las instancias. La notificación incluye `session`, por lo que el receptor puede distinguirlas. No hace falta cambiar el balanceador Python. Sin esa variable, las notificaciones están desactivadas.
+Después, iniciar o reiniciar cada instancia Baileys:
+
+```bash
+SESSION_ID=a PORT=3021 npm --prefix baileys start
+```
+
+Todas las instancias usan la URL de ese archivo; la variable de entorno `STATUS_WEBHOOK_URL` ya no se lee. Baileys ejecuta `python3` una vez al iniciar para leer `config.py`, por lo que Python debe estar disponible también donde se ejecutan las instancias. La notificación incluye `session`, por lo que el receptor puede distinguirlas. Con `STATUS_WEBHOOK_URL = ''`, las notificaciones están desactivadas.
 
 Cada cambio real del estado guardado genera un **POST con `Content-Type: application/json`**. El cuerpo es exactamente la respuesta de `/estado/{session}/{id}/{numero}` en el momento del cambio, sin envoltorios ni campos adicionales:
 
@@ -124,7 +130,7 @@ El receptor debe responder con un código **2xx**. Los avisos se guardan junto c
 
 Un reintento puede repetir una notificación si el receptor la procesó pero se perdió su respuesta. La cabecera **`X-Webhook-Id`** identifica el evento y se mantiene en todos sus intentos: usarla para evitar procesarlo dos veces. Cada aviso conserva el estado de su momento, aunque el mensaje ya haya avanzado a otro estado.
 
-Opciones adicionales:
+Opciones adicionales mediante variables de entorno:
 
 - `STATUS_WEBHOOK_TOKEN`: si se configura, envía `Authorization: Bearer <token>`.
 - `STATUS_WEBHOOK_TIMEOUT_MS`: tiempo máximo por intento; 10000 ms por defecto, entre 1 y 60000.
@@ -143,6 +149,8 @@ La cola de envío es en memoria: no reanuda envíos pendientes después de un re
 
 - `core-server.py`, `utils.py`, `config.py`: API y balanceador Python.
 - `baileys/src/`: API de cada instancia y conexión con WhatsApp.
+- `config.py`: sesiones, puertos, dirección de las instancias y URL de destino de los webhooks.
+- `baileys/config.js`: lectura automática de la URL desde `config.py`; no requiere edición.
 - `baileys/src/messages_<sesión>.db`: base de mensajes. `MESSAGE_DB_PATH` permite cambiarla.
 - `baileys/.auth_<sesión>/`: credenciales de la sesión.
 - `baileys/uploads/`: archivos temporales; se eliminan al terminar o rechazar la operación.

@@ -47,7 +47,9 @@ before(async () => {
   endpoint = await listen(receiver)
   process.env.MESSAGE_DB_PATH = path.join(temp, 'messages.db')
   process.env.UPLOAD_DIR = path.join(temp, 'uploads')
-  process.env.STATUS_WEBHOOK_URL = endpoint + '/estados'
+  require('../config').STATUS_WEBHOOK_URL = endpoint + '/estados'
+  // Una variable de entorno antigua no debe reemplazar la URL del archivo.
+  process.env.STATUS_WEBHOOK_URL = 'url-invalida-ignorada'
   process.env.STATUS_WEBHOOK_TOKEN = 'test-token'
   process.env.STATUS_WEBHOOK_TIMEOUT_MS = '250'
   store = require('../src/messageStore')

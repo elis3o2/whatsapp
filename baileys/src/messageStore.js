@@ -2,10 +2,11 @@ const { db, insertMensaje, getMensajeById, getMensajesByNumero, updateMensaje } 
 const { normalizeJid } = require('./jidUtils')
 const { state } = require('./state')
 const { createStatusWebhook } = require('./statusWebhook')
+const { STATUS_WEBHOOK_URL } = require('../config')
 
 const statusWebhook = createStatusWebhook({
   db,
-  url: process.env.STATUS_WEBHOOK_URL?.trim(),
+  url: STATUS_WEBHOOK_URL.trim(),
   token: process.env.STATUS_WEBHOOK_TOKEN || '',
   timeoutMs: Number(process.env.STATUS_WEBHOOK_TIMEOUT_MS || 10000),
 })
