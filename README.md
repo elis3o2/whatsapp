@@ -44,7 +44,7 @@ Si WhatsApp requiere un proxy, configurar `HTTPS_PROXY` en el entorno de las ins
 
 ## Vincular WhatsApp
 
-Abrir `http://localhost:3000/qr/a` y escanear desde WhatsApp → Dispositivos vinculados. El QR se devuelve como imagen PNG mientras hay una vinculación pendiente. Una vez conectado, `/qr/a` devuelve 404.
+Escanear el QR que aparece en la terminal de la instancia desde WhatsApp → Dispositivos vinculados. También se puede abrir `http://localhost:3000/qr/a`: el QR se devuelve como imagen PNG mientras hay una vinculación pendiente. Una vez conectado, `/qr/a` devuelve 404.
 
 Consultar `http://localhost:3000/status-all` para ver todas las sesiones. Las credenciales existentes de Baileys en `baileys/.auth_<sesión>/` se siguen usando.
 

@@ -76,10 +76,14 @@ async function connect() {
       if (state.sock !== sock || state.stopping) return
       const { connection, lastDisconnect, qr } = update
       if (qr) {
-        const png = await QRCode.toBuffer(qr)
+        const [png, terminalQr] = await Promise.all([
+          QRCode.toBuffer(qr),
+          QRCode.toString(qr, { type: 'terminal', small: true }),
+        ])
         if (state.sock === sock && !state.clientReady && !state.stopping) {
           state.qr = png
           console.log(`Sesión ${SESSION_ID}: QR disponible en /qr`)
+          console.log(terminalQr)
         }
       }
       if (connection === 'open') {
